@@ -1,9 +1,12 @@
 {
-  "name": "Copy of SmartGov QMS - City e-Seva",
+  "name": "SmartGov QMS",
   "description": "A modern, AI-powered Queue Management System for government services, providing real-time token tracking and voice-assisted guidance.",
   "requestFramePermissions": [
     "camera",
     "geolocation",
     "microphone"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
   ]
 }

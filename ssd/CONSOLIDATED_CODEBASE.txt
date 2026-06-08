@@ -1,0 +1,1009 @@
+================================================================================
+SMARTGOV QUEUE MANAGEMENT SYSTEM (QMS) - CONSOLIDATED CODEBASE
+================================================================================
+
+This file contains the complete consolidated codebase for the SmartGov QMS, an
+Indian City e-Seva Queue Management System with real-time Socket.io updates,
+multilingual (English, Kannada, Hindi) localization, and live voice mode with
+Gemini model context. 
+
+Copy and paste the entire content of this file to share the full project context
+with Gemini in a single prompt!
+
+---
+FILE TABLE OF CONTENTS:
+1. package.json
+2. server.ts
+3. App.tsx
+4. types.ts
+5. constants.tsx
+6. i18n.ts
+7. services/geminiService.ts
+8. services/audioService.ts
+================================================================================
+
+<!-- START OF FILE: package.json -->
+<file path="package.json">
+{
+  "name": "smartgov-qms",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "tsx server.ts",
+    "build": "vite build && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist/server.cjs",
+    "start": "node dist/server.cjs",
+    "lint": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@google/genai": "^1.38.0",
+    "express": "^5.2.1",
+    "lucide-react": "^0.475.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "socket.io": "^4.8.3",
+    "socket.io-client": "^4.8.3",
+    "tsx": "^4.21.0"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.6",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "autoprefixer": "^10.4.20",
+    "esbuild": "^0.28.0",
+    "postcss": "^8.4.49",
+    "tailwindcss": "^3.4.17",
+    "typescript": "^5.7.3",
+    "vite": "^6.0.0"
+  }
+}
+</file>
+<!-- END OF FILE: package.json -->
+
+<!-- START OF FILE: server.ts -->
+<file path="server.ts">
+import express from 'express';
+import { createServer } from 'http';
+import { Server } from 'socket.io';
+import { createServer as createViteServer } from 'vite';
+import path from 'path';
+import { fileURLToPath } from 'url';
+
+const resolvedFilename = typeof __filename !== 'undefined'
+  ? __filename
+  : fileURLToPath(import.meta.url);
+
+const resolvedDirname = typeof __dirname !== 'undefined'
+  ? __dirname
+  : path.dirname(resolvedFilename);
+
+async function startServer() {
+  const app = express();
+  const httpServer = createServer(app);
+  const io = new Server(httpServer, {
+    cors: {
+      origin: "*",
+      methods: ["GET", "POST"]
+    }
+  });
+
+  app.use(express.json());
+
+  // In-memory "database"
+  const registrations: any[] = [];
+  const activeTokens: any[] = [];
+
+  // API Routes
+  app.get('/api/registrations', (req, res) => {
+    res.json(registrations);
+  });
+
+  app.post('/api/register', (req, res) => {
+    const user = req.body;
+    const registration = {
+      ...user,
+      id: Math.random().toString(36).substr(2, 9),
+      timestamp: new Date().toISOString()
+    };
+    registrations.push(registration);
+    io.emit('new_registration', registration);
+    res.status(201).json(registration);
+  });
+
+  app.get('/api/tokens', (req, res) => {
+    res.json(activeTokens);
+  });
+
+  app.post('/api/tokens', (req, res) => {
+    const token = req.body;
+    activeTokens.push(token);
+    io.emit('new_token', token);
+    res.status(201).json(token);
+  });
+
+  app.get('/api/queue-counts', (req, res) => {
+    const counts: Record<string, number> = {};
+    activeTokens.forEach(token => {
+      counts[token.serviceId] = (counts[token.serviceId] || 0) + 1;
+    });
+    res.json(counts);
+  });
+
+  // Socket.io logic
+  io.on('connection', (socket) => {
+    console.log('Client connected:', socket.id);
+    
+    socket.on('disconnect', () => {
+      console.log('Client disconnected:', socket.id);
+    });
+  });
+
+  // Vite middleware for development
+  if (process.env.NODE_ENV !== 'production') {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    app.use(express.static(path.join(resolvedDirname, 'dist')));
+    app.get('*all', (req, res) => {
+      res.sendFile(path.join(resolvedDirname, 'dist', 'index.html'));
+    });
+  }
+
+  const PORT = 3000;
+  httpServer.listen(PORT, '0.0.0.0', () => {
+    console.log(`Server running at http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer();
+</file>
+<!-- END OF FILE: server.ts -->
+
+<!-- START OF FILE: App.tsx -->
+<file path="App.tsx">
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import { ViewState, Token, Service, User, NotificationToast, Language, AppNotification } from './types';
+import { SERVICES, COLORS } from './constants';
+import Header from './components/Header';
+import ServiceCard from './components/ServiceCard';
+import TokenDetail from './components/TokenDetail';
+import BottomNav from './components/BottomNav';
+import Login from './components/Login';
+import Profile from './components/Profile';
+import ToastContainer from './components/ToastContainer';
+import MitraAssistant from './components/MitraAssistant';
+import BookingModal from './components/BookingModal';
+import NotificationInbox from './components/NotificationInbox';
+import Dashboard from './components/Dashboard';
+import { getGroundedServiceInfo } from './services/geminiService';
+import { t } from './i18n';
+import { io } from 'socket.io-client';
+import { Zap, Radio, Mic, LayoutDashboard } from 'lucide-react';
+
+const socket = io(window.location.origin);
+
+const BROADCASTS = [
+  "Center A-101 efficiency increased by 15%",
+  "New biometric node active in Koramangala",
+  "Holiday schedule: Centers close 1pm on Friday",
+  "System Sync complete for all Karnataka nodes"
+];
+
+const App: React.FC = () => {
+  const [user, setUser] = useState<User | null>(null);
+  const [currentView, setCurrentView] = useState<ViewState>('login');
+  const [activeToken, setActiveToken] = useState<Token | null>(null);
+  const [history, setHistory] = useState<Token[]>([]);
+  const [notifications, setNotifications] = useState<AppNotification[]>([]);
+  const [groundedInfo, setGroundedInfo] = useState<any>(null);
+  const [isLoadingGrounded, setIsLoadingGrounded] = useState(false);
+  const [isSyncing, setIsSyncing] = useState(false);
+  const [toasts, setToasts] = useState<NotificationToast[]>([]);
+  const [isMitraActive, setIsMitraActive] = useState(false);
+  const [selectedService, setSelectedService] = useState<Service | null>(null);
+  const [broadcast, setBroadcast] = useState(BROADCASTS[0]);
+  const [language, setLanguage] = useState<Language>('en');
+  const [liveServices, setLiveServices] = useState<Service[]>(SERVICES.map(s => ({ ...s, currentQueue: 0 })));
+
+  // Fetch live queue counts
+  const fetchQueueCounts = useCallback(async (retries = 3) => {
+    try {
+      const res = await fetch('/api/queue-counts');
+      if (!res.ok) throw new Error(`HTTP error! status: ${res.status}`);
+      const counts = await res.json();
+      setLiveServices(prev => prev.map(s => ({
+        ...s,
+        currentQueue: counts[s.id] || 0
+      })));
+    } catch (e) {
+      console.error('Failed to fetch queue counts', e);
+      if (retries > 0) {
+        setTimeout(() => fetchQueueCounts(retries - 1), 2000);
+      }
+    }
+  }, []);
+
+  // Socket listeners
+  useEffect(() => {
+    fetchQueueCounts();
+    
+    socket.on('new_registration', (reg) => {
+      addToast(`New citizen registered: ${reg.name}`, 'info');
+    });
+
+    socket.on('new_token', (token) => {
+      fetchQueueCounts(); // Refresh counts when a new token is issued
+      if (token.residentName !== user?.name) {
+        addToast(`New token issued for ${token.serviceName}`, 'success');
+      }
+    });
+
+    return () => {
+      socket.off('new_registration');
+      socket.off('new_token');
+    };
+  }, [user, fetchQueueCounts]);
+
+  // Simulation loop for queue movement
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setBroadcast(BROADCASTS[Math.floor(Math.random() * BROADCASTS.length)]);
+      
+      if (activeToken && activeToken.position > 0) {
+        setActiveToken(prev => {
+          if (!prev || prev.position <= 0) return prev;
+          const newPos = prev.position - 1;
+          const estTime = new Date(Date.now() + newPos * 10 * 60000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+          return { ...prev, position: newPos, estTime: newPos === 0 ? 'NOW' : estTime, counter: newPos === 0 ? 'A1' : 'Waiting...' };
+        });
+      }
+    }, 15000);
+    return () => clearInterval(timer);
+  }, [activeToken]);
+
+  const addToast = (message: string, type: any) => {
+    const id = Math.random().toString(36).substr(2, 9);
+    setToasts(prev => [...prev, { id, message, type }]);
+    if (['sms', 'warning'].includes(type)) {
+      setNotifications(prev => [{ id, title: 'Alert', message, timestamp: 'Just now', type: 'system', isRead: false }, ...prev]);
+    }
+    setTimeout(() => setToasts(prev => prev.filter(t => t.id !== id)), 4000);
+  };
+
+  const handleBooking = async (service: Service) => {
+    setIsSyncing(true);
+    setSelectedService(null);
+    await new Promise(r => setTimeout(r, 1500));
+    
+    const newToken: Token = {
+      id: Math.random().toString(36).substr(2, 9),
+      serviceId: service.id,
+      serviceName: service.title,
+      residentName: user?.name || 'Citizen',
+      number: `${service.title[0]}${Math.floor(Math.random() * 900) + 100}`,
+      position: service.currentQueue + 1,
+      estTime: new Date(Date.now() + 45 * 60000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      counter: 'Waiting...',
+      timestamp: new Date().toLocaleTimeString()
+    };
+
+    // Save token to server for real-time tracking
+    try {
+      await fetch('/api/tokens', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(newToken)
+      });
+    } catch (e) {
+      console.error('Failed to sync token', e);
+    }
+    
+    setActiveToken(newToken);
+    setCurrentView('token');
+    setIsSyncing(false);
+
+    setIsLoadingGrounded(true);
+    const info = await getGroundedServiceInfo(service.title, undefined, undefined, language);
+    setGroundedInfo(info);
+    setIsLoadingGrounded(false);
+  };
+
+  const handleLogin = async (u: User) => {
+    setUser(u);
+    setCurrentView('home');
+    
+    // Save registration to server
+    try {
+      await fetch('/api/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(u)
+      });
+    } catch (e) {
+      console.error('Failed to sync registration', e);
+    }
+  };
+
+  if (currentView === 'login' && !user) {
+    return <Login language={language} onLogin={handleLogin} />;
+  }
+
+  return (
+    <div className="flex flex-col min-h-screen bg-white max-w-md mx-auto shadow-2xl relative overflow-hidden border-x border-gray-100">
+      <Header 
+        user={user} 
+        language={language} 
+        unreadCount={notifications.filter(n => !n.isRead).length}
+        onOpenNotifications={() => setCurrentView('notifications')}
+        onLogout={() => { setUser(null); setCurrentView('login'); }} 
+      />
+      <ToastContainer toasts={toasts} />
+      
+      {selectedService && (
+        <BookingModal 
+          service={selectedService} 
+          userName={user?.name || ''} 
+          onClose={() => setSelectedService(null)} 
+          onConfirm={() => handleBooking(selectedService)} 
+        />
+      )}
+
+      {isSyncing && (
+        <div className="absolute inset-0 z-[100] bg-white/90 flex flex-col items-center justify-center text-[#000080]">
+           <div className="w-12 h-12 border-4 border-[#000080]/20 border-t-[#000080] rounded-full animate-spin mb-4"></div>
+           <p className="font-black text-sm uppercase">Securing Your Spot...</p>
+        </div>
+      )}
+
+      <main className="flex-1 overflow-y-auto px-4 pt-6 pb-24">
+        {currentView === 'home' && (
+          <div className="space-y-6 animate-in fade-in duration-300">
+            <div>
+              <h2 className="text-2xl font-black text-gray-900 tracking-tight">Namaste, {user?.name?.split(' ')[0]}</h2>
+              <p className="text-sm text-[#138808] font-bold">City Node active: Bengaluru-IND</p>
+            </div>
+
+            <div className="bg-blue-600 p-4 rounded-[28px] text-white flex items-center gap-4 relative overflow-hidden shadow-lg">
+              <div className="w-10 h-10 bg-white/20 rounded-2xl flex items-center justify-center shrink-0">
+                <Radio size={20} className="animate-pulse" />
+              </div>
+              <div className="flex-1">
+                <p className="text-[9px] font-black uppercase tracking-widest opacity-80 mb-0.5">Live Broadcast</p>
+                <p className="text-xs font-bold truncate pr-4">{broadcast}</p>
+              </div>
+              <Zap size={14} className="text-orange-400 shrink-0" />
+            </div>
+
+            <div className="grid grid-cols-2 gap-4">
+              {liveServices.map(svc => (
+                <ServiceCard key={svc.id} language={language} service={svc} onSelect={() => setSelectedService(svc)} />
+              ))}
+            </div>
+          </div>
+        )}
+
+        {currentView === 'notifications' && (
+          <NotificationInbox 
+            notifications={notifications} 
+            language={language} 
+            onMarkAsRead={(id) => setNotifications(prev => prev.map(n => n.id === id ? { ...n, isRead: true } : n))}
+            onClearAll={() => setNotifications([])}
+          />
+        )}
+
+        {currentView === 'token' && activeToken && (
+          <TokenDetail 
+            token={activeToken} 
+            language={language}
+            groundedInfo={groundedInfo}
+            isLoadingGrounded={isLoadingGrounded}
+            onCancel={() => { setActiveToken(null); setCurrentView('home'); }} 
+            onFinish={() => { setHistory(prev => [activeToken, ...prev]); setActiveToken(null); setCurrentView('home'); }}
+          />
+        )}
+
+        {currentView === 'profile' && user && (
+          <Profile user={user} language={language} onLanguageChange={setLanguage} onUpdatePrefs={p => setUser({...user, ...p})} onLogout={() => setUser(null)} />
+        )}
+
+        {currentView === 'history' && (
+          <div className="space-y-4">
+             <h2 className="text-2xl font-black text-gray-900">Visit History</h2>
+             {history.length === 0 ? <p className="text-center py-20 opacity-30 uppercase font-black tracking-widest text-[10px]">No Records Found</p> : 
+               history.map(h => (
+                 <div key={h.id} className="bg-white p-5 rounded-3xl border border-gray-100 flex justify-between items-center">
+                    <div>
+                      <p className="font-black text-gray-800">{h.serviceName}</p>
+                      <p className="text-[10px] text-gray-400 uppercase font-bold mt-1">{h.timestamp}</p>
+                    </div>
+                    <span className="bg-green-100 text-green-700 text-[9px] font-black px-3 py-1 rounded-full uppercase">Completed</span>
+                 </div>
+               ))
+             }
+          </div>
+        )}
+
+        {currentView === 'dashboard' && (
+          <Dashboard language={language} onBack={() => setCurrentView('home')} />
+        )}
+      </main>
+
+      <BottomNav language={language} activeView={currentView} onChange={setCurrentView} hasActiveToken={!!activeToken} />
+      
+      {/* Dashboard Toggle Button */}
+      <button 
+        onClick={() => setCurrentView('dashboard')} 
+        className="fixed bottom-24 left-6 w-12 h-12 bg-white border border-gray-100 rounded-full shadow-lg flex items-center justify-center text-gray-600 z-50 active:scale-95 transition-all"
+      >
+        <LayoutDashboard size={20} />
+      </button>
+
+      {isMitraActive && <MitraAssistant language={language} onClose={() => setIsMitraActive(false)} />}
+      <button onClick={() => setIsMitraActive(true)} className="fixed bottom-24 right-6 w-16 h-16 bg-[#138808] rounded-full shadow-2xl flex items-center justify-center text-white z-50 border-4 border-white active:scale-95 transition-all">
+        <Mic size={24} />
+      </button>
+    </div>
+  );
+};
+
+export default App;
+</file>
+<!-- END OF FILE: App.tsx -->
+
+<!-- START OF FILE: types.ts -->
+<file path="types.ts">
+export type Language = 'en' | 'kn' | 'hi';
+
+export interface Service {
+  id: string;
+  title: string;
+  waitTime: string; 
+  statusColor: 'green' | 'orange' | 'red';
+  icon: string;
+  currentQueue: number;
+  activeCounters: number;
+  processingTimeMinutes: number; 
+}
+
+export interface Token {
+  id: string;
+  serviceId: string;
+  serviceName: string;
+  number: string;
+  position: number;
+  estTime: string;
+  counter: string;
+  timestamp: string;
+  notified?: boolean;
+  proximityNotified?: boolean; 
+  residentName?: string;
+  isScheduled?: boolean;
+  appointmentDate?: string;
+  appointmentTime?: string;
+  isDelayed?: boolean;
+  delayReason?: string;
+  pacingStatus?: 'On Time' | 'Delayed' | 'Ahead';
+  processingTimeMinutes?: number;
+  activeCounters?: number;
+}
+
+export interface ChatMessage {
+  role: 'user' | 'model';
+  text: string;
+}
+
+export interface AppNotification {
+  id: string;
+  title: string;
+  message: string;
+  timestamp: string;
+  type: 'sms' | 'email' | 'system' | 'update';
+  isRead: boolean;
+}
+
+export interface User {
+  name: string;
+  email: string;
+  phone?: string;
+  role: 'citizen' | 'official';
+  id: string;
+  isVerified: boolean;
+  avatar?: string;
+  emailNotifications: boolean;
+  smsNotifications: boolean; 
+  pushNotifications: boolean; 
+}
+
+export interface NotificationToast {
+  id: string;
+  message: string;
+  type: 'info' | 'success' | 'email' | 'help' | 'warning' | 'sms';
+}
+
+export type ViewState = 'login' | 'home' | 'token' | 'history' | 'chat' | 'profile' | 'notifications' | 'dashboard';
+</file>
+<!-- END OF FILE: types.ts -->
+
+<!-- START OF FILE: constants.tsx -->
+<file path="constants.tsx">
+import { Service } from './types';
+
+export const SERVICES: Service[] = [
+  { 
+    id: '1', 
+    title: 'Aadhaar', 
+    waitTime: 'Calculating...', 
+    statusColor: 'orange', 
+    icon: 'credit_card', 
+    currentQueue: 0, 
+    activeCounters: 3,
+    processingTimeMinutes: 17 
+  },
+  { 
+    id: '2', 
+    title: 'License', 
+    waitTime: 'Calculating...', 
+    statusColor: 'red', 
+    icon: 'directions_car', 
+    currentQueue: 0, 
+    activeCounters: 2,
+    processingTimeMinutes: 35 
+  },
+  { 
+    id: '7', 
+    title: 'Income/Caste', 
+    waitTime: 'Calculating...', 
+    statusColor: 'green', 
+    icon: 'file_text', 
+    currentQueue: 0, 
+    activeCounters: 3,
+    processingTimeMinutes: 15 
+  },
+  { 
+    id: '3', 
+    title: 'Property Tax', 
+    waitTime: 'Calculating...', 
+    statusColor: 'green', 
+    icon: 'home', 
+    currentQueue: 0, 
+    activeCounters: 2,
+    processingTimeMinutes: 10 
+  },
+  { 
+    id: '4', 
+    title: 'Passport', 
+    waitTime: 'Calculating...', 
+    statusColor: 'red', 
+    icon: 'book', 
+    currentQueue: 0, 
+    activeCounters: 4,
+    processingTimeMinutes: 45 
+  },
+  { 
+    id: '6', 
+    title: 'Vaccine', 
+    waitTime: 'Calculating...', 
+    statusColor: 'orange', 
+    icon: 'local_hospital', 
+    currentQueue: 0, 
+    activeCounters: 2,
+    processingTimeMinutes: 12 
+  },
+  { 
+    id: '8', 
+    title: 'Ration Card', 
+    waitTime: 'Calculating...', 
+    statusColor: 'green', 
+    icon: 'shopping_basket', 
+    currentQueue: 0, 
+    activeCounters: 2,
+    processingTimeMinutes: 20 
+  },
+  { 
+    id: '9', 
+    title: 'Birth Certificate', 
+    waitTime: 'Calculating...', 
+    statusColor: 'green', 
+    icon: 'baby', 
+    currentQueue: 0, 
+    activeCounters: 1,
+    processingTimeMinutes: 15 
+  },
+  { 
+    id: '10', 
+    title: 'Water Bill', 
+    waitTime: 'Calculating...', 
+    statusColor: 'green', 
+    icon: 'droplets', 
+    currentQueue: 0, 
+    activeCounters: 1,
+    processingTimeMinutes: 8 
+  },
+  { 
+    id: '11', 
+    title: 'Electricity Bill', 
+    waitTime: 'Calculating...', 
+    statusColor: 'green', 
+    icon: 'zap', 
+    currentQueue: 0, 
+    activeCounters: 2,
+    processingTimeMinutes: 10 
+  },
+  { 
+    id: '12', 
+    title: 'PAN Card', 
+    waitTime: 'Calculating...', 
+    statusColor: 'orange', 
+    icon: 'id_card', 
+    currentQueue: 0, 
+    activeCounters: 3,
+    processingTimeMinutes: 20 
+  },
+  { 
+    id: '13', 
+    title: 'Voter ID', 
+    waitTime: 'Calculating...', 
+    statusColor: 'red', 
+    icon: 'vote', 
+    currentQueue: 0, 
+    activeCounters: 2,
+    processingTimeMinutes: 25 
+  },
+  { 
+    id: '14', 
+    title: 'Marriage Reg.', 
+    waitTime: 'Calculating...', 
+    statusColor: 'green', 
+    icon: 'heart', 
+    currentQueue: 0, 
+    activeCounters: 1,
+    processingTimeMinutes: 30 
+  },
+  { 
+    id: '15', 
+    title: 'Trade License', 
+    waitTime: 'Calculating...', 
+    statusColor: 'orange', 
+    icon: 'briefcase', 
+    currentQueue: 0, 
+    activeCounters: 2,
+    processingTimeMinutes: 40 
+  },
+  { 
+    id: '16', 
+    title: 'Senior Citizen Card', 
+    waitTime: 'Calculating...', 
+    statusColor: 'green', 
+    icon: 'users', 
+    currentQueue: 0, 
+    activeCounters: 1,
+    processingTimeMinutes: 15 
+  }
+];
+
+export const COLORS = {
+  navy: '#000080',
+  saffron: '#FF9933',
+  green: '#138808',
+  white: '#FFFFFF',
+  background: '#FFFFFF',
+  status: {
+    green: { bg: 'bg-green-100', text: 'text-green-700' },
+    orange: { bg: 'bg-orange-100', text: 'text-orange-700' },
+    red: { bg: 'bg-red-100', text: 'text-red-700' },
+  }
+};
+</file>
+<!-- END OF FILE: constants.tsx -->
+
+<!-- START OF FILE: i18n.ts -->
+<file path="i18n.ts">
+import { Language } from './types';
+
+export const translations = {
+  en: {
+    namaste: "Namaste",
+    welcomeTitle: "SmartGov QMS",
+    nodeActive: "Bengaluru e-Governance Node Active",
+    queueIntel: "Queue Intelligence",
+    intelDesc: "Live throttle monitoring is active. Your wait times are adjusted automatically for 99% accuracy.",
+    searchPlaceholder: "Search services...",
+    allServices: "All Services",
+    fastMove: "Fast Move",
+    moderate: "Moderate",
+    heavyLoad: "Heavy Load",
+    noResults: "No services match your criteria",
+    history: "Visit History",
+    noHistory: "No records found",
+    completed: "Completed",
+    for: "For",
+    home: "Home",
+    token: "Token",
+    log: "Log",
+    user: "User",
+    profile: "Profile",
+    langSelect: "Language Preference",
+    logout: "Logout of Portal",
+    securityStatus: "Security Status",
+    verifiedAadhaar: "Verified Aadhaar Identity",
+    yourTurn: "Your Turn",
+    estArrival: "Est. Arrival",
+    serviceGuidelines: "Service Guidelines",
+    now: "NOW",
+    completeTrans: "Complete Transaction",
+    declineExit: "Decline & Exit Queue",
+    loginCitizen: "Citizen Access",
+    loginOfficial: "Official Portal",
+    fullName: "Full Name",
+    phoneAadhaar: "Number",
+    verify: "Verify",
+    enterDashboard: "Enter Dashboard",
+    demoCode: "Demo code: 1234",
+    aadhaar: "Aadhaar",
+    license: "License",
+    propertyTax: "Property Tax",
+    passport: "Passport",
+    vaccine: "Vaccine",
+    incomeCaste: "Income/Caste Certificate",
+    marriageReg: "Marriage Registration",
+    tradeLicense: "Trade License",
+    seniorCitizen: "Senior Citizen Card",
+    mitraIntro: "Namaste! I am your Mitra. I can speak to you! Click the microphone to start a voice conversation, or ask me anything.",
+    askAnything: "Ask anything (e.g. 'How do I pay tax?')",
+    ask: "Ask",
+    voiceMode: "Voice Mode",
+    listen: "Listen",
+  },
+  kn: {
+    namaste: "ನಮಸ್ತೆ",
+    welcomeTitle: "ಸ್ಮಾರ್ಟ್ ಗವರ್ನಮೆಂಟ್ QMS",
+    nodeActive: "ಬೆಂಗಳೂರು ಇ-ಆಡಳಿತ ನೋಡ್ ಸಕ್ರಿಯವಾಗಿದೆ",
+    queueIntel: "ಸರತಿ ಬುದ್ಧಿವಂತಿಕೆ",
+    intelDesc: "ಲೈವ್ ಮಾನಿಟರಿಂಗ್ ಸಕ್ರಿಯವಾಗಿದೆ. ನಿಖರತೆಗಾಗಿ ನಿಮ್ಮ ಕಾಯುವ ಸಮಯವನ್ನು ಸ್ವಯಂಚಾಲಿತವಾಗಿ ಹೊಂದಿಸಲಾಗುತ್ತದೆ.",
+    searchPlaceholder: "ಸೇವೆಗಳನ್ನು ಹುಡುಕಿ...",
+    allServices: "ಎಲ್ಲಾ ಸೇವೆಗಳು",
+    fastMove: "ವೇಗದ ಚಲನೆ",
+    moderate: "ಮಧ್ಯಮ",
+    heavyLoad: "ಹೆಚ್ಚಿನ ಹೊರೆ",
+    noResults: "ನಿಮ್ಮ ಹುಡುಕಾಟಕ್ಕೆ ಯಾವುದೇ ಸೇವೆಗಳು ಹೊಂದಿಕೆಯಾಗುತ್ತಿಲ್ಲ",
+    history: "ಭೇಟಿಯ ಇತಿಹಾಸ",
+    noHistory: "ಯಾವುದೇ ದಾಖಲೆಗಳು ಕಂಡುಬಂದಿಲ್ಲ",
+    completed: "ಪೂರ್ಣಗೊಂಡಿದೆ",
+    for: "ಇವರಿಗೆ",
+    home: "ಮನೆ",
+    token: "ಟೋಕನ್",
+    log: "ದಾಖಲೆ",
+    user: "ಬಳಕೆದಾರ",
+    profile: "ಪ್ರೊಫೈಲ್",
+    langSelect: "ಭಾಷೆಯ ಆದ್ಯತೆ",
+    logout: "ಪೋರ್ಟಲ್‌ನಿಂದ ನಿರ್ಗಮಿಸಿ",
+    securityStatus: "ಭದ್ರತಾ ಸ್ಥಿತಿ",
+    verifiedAadhaar: "ಪರಿಶೀಲಿಸಿದ ಆಧಾರ್ ಗುರುತು",
+    yourTurn: "ನಿಮ್ಮ ಸರದಿ",
+    estArrival: "ಅಂದಾಜು ಆಗಮನ",
+    serviceGuidelines: "ಸೇವಾ ಮಾರ್ಗಸೂಚಿಗಳು",
+    now: "ಈಗ",
+    completeTrans: "ವಹಿವಾಟು ಪೂರ್ಣಗೊಳಿಸಿ",
+    declineExit: "ನಿರಾಕರಿಸಿ ಮತ್ತು ನಿರ್ಗಮಿಸಿ",
+    loginCitizen: "ನಾಗರಿಕ ಪ್ರವೇಶ",
+    loginOfficial: "ಅಧಿಕೃತ ಪೋರ್ಟಲ್",
+    fullName: "ಪೂರ್ಣ ಹೆಸರು",
+    phoneAadhaar: "ಸಂಖ್ಯೆ",
+    verify: "ಪರಿಶೀಲಿಸಿ",
+    enterDashboard: "ಡ್ಯಾಶ್‌ಬೋರ್ಡ್ ಪ್ರವೇಶಿಸಿ",
+    demoCode: "ಡೆಮೊ ಕೋಡ್: 1234",
+    aadhaar: "ಆಧಾರ್",
+    license: "ಪರವಾನಗಿ",
+    propertyTax: "ಆಸ್ತಿ ತೆರಿಗೆ",
+    passport: "ಪಾಸ್‌ಪೋರ್ಟ್",
+    vaccine: "ಲಸಿಕೆ",
+    incomeCaste: "ಆದಾಯ ಮತ್ತು ಜಾತಿ ಪ್ರಮಾಣಪತ್ರ",
+    marriageReg: "ವಿವಾಹ ನೋಂದಣಿ",
+    tradeLicense: "ವ್ಯಾಪಾರ ಪರವಾನಗಿ",
+    seniorCitizen: "ಹಿರಿಯ ನಾಗರಿಕರ ಕಾರ್ಡ್",
+    mitraIntro: "ನಮಸ್ತೆ! ನಾನು ನಿಮ್ಮ ಮಿತ್ರ. ನಾನು ನಿಮ್ಮೊಂದಿಗೆ ಮಾತನಾಡಬಲ್ಲೆ! ಧ್ವನಿ ಸಂಭಾಷಣೆ ಪ್ರಾರಂಭಿಸಲು ಮೈಕ್ರೊಫೋನ್ ಕ್ಲಿಕ್ ಮಾಡಿ.",
+    askAnything: "ಏನನ್ನಾದರೂ ಕೇಳಿ",
+    ask: "ಕೇಳಿ",
+    voiceMode: "ಧ್ವನಿ ಮೋಡ್",
+    listen: "ಕೇಳಿ",
+  },
+  hi: {
+    namaste: "नमस्ते",
+    welcomeTitle: "स्मार्टगव QMS",
+    nodeActive: "बेंगलुरु ई-गवर्नेंस नोड सक्रिय",
+    queueIntel: "कतार इंटेलिजेंस",
+    intelDesc: "लाइव मॉनिटरिंग सक्रिय है। सटीकता के लिए आपका प्रतीक्षा समय स्वचालित रूप से समायोजित किया जाता है।",
+    searchPlaceholder: "सेवाएं खोजें...",
+    allServices: "सभी सेवाएं",
+    fastMove: "तेजी से",
+    moderate: "मध्यम",
+    heavyLoad: "भारी लोड",
+    noResults: "आपकी खोज के लिए कोई सेवा नहीं मिली",
+    history: "विज़िट इतिहास",
+    noHistory: "कोई रिकॉर्ड नहीं मिला",
+    completed: "पूरा हुआ",
+    for: "के लिए",
+    home: "होम",
+    token: "टोकन",
+    log: "लॉग",
+    user: "यूजर",
+    profile: "प्रोफ़ाइल",
+    langSelect: "भाषा प्राथमिकता",
+    logout: "पोर्टल से लॉगआउट करें",
+    securityStatus: "सुरक्षा स्थिति",
+    verifiedAadhaar: "सत्यापित आधार पहचान",
+    yourTurn: "आपकी बारी",
+    estArrival: "अनुमानित आगमन",
+    serviceGuidelines: "सेवा दिशानिर्देश",
+    now: "अभी",
+    completeTrans: "लेनदेन पूरा करें",
+    declineExit: "अस्वीकार करें और बाहर निकलें",
+    loginCitizen: "नागरिक पहुंच",
+    loginOfficial: "आधिकारिक पोर्टल",
+    fullName: "पूरा नाम",
+    phoneAadhaar: "नंबर",
+    verify: "सत्यापित करें",
+    enterDashboard: "डैशबोर्ड में प्रवेश करें",
+    demoCode: "डेमो कोड: 1234",
+    aadhaar: "आधार",
+    license: "लाइसेंस",
+    propertyTax: "संपत्ति कर",
+    passport: "पासपोर्ट",
+    vaccine: "टीका",
+    incomeCaste: "आय और जाति प्रमाण पत्र",
+    marriageReg: "विवाह पंजीकरण",
+    tradeLicense: "व्यापार लाइसेंस",
+    seniorCitizen: "वरिष्ठ नागरिक कार्ड",
+    mitraIntro: "नमस्ते! मैं आपका मित्र हूं। मैं आपसे बात कर सकता हूं! बातचीत शुरू करने के लिए माइक पर क्लिक करें।",
+    askAnything: "कुछ भी पूछें",
+    ask: "पूछें",
+    voiceMode: "वॉयस मोड",
+    listen: "सुनें",
+  }
+};
+
+export const t = (key: keyof typeof translations['en'], lang: Language) => {
+  return translations[lang][key] || translations['en'][key];
+};
+
+export const translateService = (title: string, lang: Language) => {
+  const keyMap: Record<string, keyof typeof translations['en']> = {
+    'Aadhaar': 'aadhaar',
+    'License': 'license',
+    'Passport': 'passport',
+    'Vaccine': 'vaccine',
+    'Property Tax': 'propertyTax',
+    'Income/Caste': 'incomeCaste',
+    'Marriage Reg.': 'marriageReg',
+    'Trade License': 'tradeLicense',
+    'Senior Citizen Card': 'seniorCitizen'
+  };
+  
+  const key = keyMap[title];
+  return key ? t(key, lang) : title;
+};
+</file>
+<!-- END OF FILE: i18n.ts -->
+
+<!-- START OF FILE: services/geminiService.ts -->
+<file path="services/geminiService.ts">
+import { GoogleGenAI } from "@google/genai";
+import { Language, Service } from "../types";
+
+const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY || "" });
+
+export async function getGroundedServiceInfo(serviceName: string, userLat?: number, userLng?: number, lang: Language = 'en') {
+  if (!process.env.GEMINI_API_KEY) return { text: "AI features temporarily unavailable.", sources: [] };
+  
+  try {
+    const response = await ai.models.generateContent({
+      model: "gemini-3-flash-preview",
+      contents: [{ role: 'user', parts: [{ text: `Find information for ${serviceName} services near Bengaluru. Focus on official requirements and portals. Response language: ${lang}.` }] }],
+      config: {
+        tools: [{ googleMaps: {} }],
+        toolConfig: {
+          retrievalConfig: {
+            latLng: {
+              latitude: userLat || 12.9716,
+              longitude: userLng || 77.5946
+            }
+          }
+        }
+      },
+    });
+
+    const text = response.text || "Requirements available at center.";
+    const sources = response.candidates?.[0]?.groundingMetadata?.groundingChunks
+      ?.map((chunk: any) => {
+        if (chunk.maps) return { title: chunk.maps.title || 'Maps', uri: chunk.maps.uri };
+        if (chunk.web) return { title: chunk.web.title || 'Official', uri: chunk.web.uri };
+        return null;
+      }).filter((s: any) => s !== null) || [];
+    return { text, sources };
+  } catch (e) {
+    console.error("Grounded Info Error:", e);
+    return { text: `Documentation for ${serviceName} requires Aadhaar and proof of address.`, sources: [{ title: 'Gov Portal', uri: 'https://karnatakaone.gov.in/' }] };
+  }
+}
+
+export async function getChatResponse(history: any[], message: string) {
+  try {
+    if (!process.env.GEMINI_API_KEY) return "AI features temporarily unavailable.";
+    
+    const response = await ai.models.generateContent({ 
+      model: 'gemini-3-flash-preview',
+      contents: [{ role: 'user', parts: [{ text: message }] }],
+      config: {
+        systemInstruction: 'You are Mitra, an expert assistant for the Indian City e-Seva QMS system. Help citizens with queue, documents, and navigation.' 
+      }
+    });
+    return response.text || "I'm sorry, I couldn't process that.";
+  } catch (e) { 
+    console.error("Chat Error:", e);
+    return "Connectivity issue. Please check your network."; 
+  }
+}
+</file>
+<!-- END OF FILE: services/geminiService.ts -->
+
+<!-- START OF FILE: services/audioService.ts -->
+<file path="services/audioService.ts">
+import { GoogleGenAI, Modality } from "@google/genai";
+
+export function decodeBase64(base64: string): Uint8Array {
+  const binaryString = atob(base64);
+  const bytes = new Uint8Array(binaryString.length);
+  for (let i = 0; i < binaryString.length; i++) { bytes[i] = binaryString.charCodeAt(i); }
+  return bytes;
+}
+
+export function encodeBase64(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.byteLength; i++) { binary += String.fromCharCode(bytes[i]); }
+  return btoa(binary);
+}
+
+export async function decodeAudioData(data: Uint8Array, ctx: AudioContext, sampleRate: number = 24000, numChannels: number = 1): Promise<AudioBuffer> {
+  const dataInt16 = new Int16Array(data.buffer);
+  const frameCount = dataInt16.length / numChannels;
+  const buffer = ctx.createBuffer(numChannels, frameCount, sampleRate);
+  for (let channel = 0; channel < numChannels; channel++) {
+    const channelData = buffer.getChannelData(channel);
+    for (let i = 0; i < frameCount; i++) { channelData[i] = dataInt16[i * numChannels + channel] / 32768.0; }
+  }
+  return buffer;
+}
+
+export async function speakText(text: string, voice: string = 'Kore') {
+  const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+  try {
+    const response = await ai.models.generateContent({
+      model: "gemini-3.1-flash-tts-preview",
+      contents: [{ parts: [{ text }] }],
+      config: {
+        responseModalities: [Modality.AUDIO],
+        speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } } },
+      },
+    });
+    const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+    if (base64Audio) {
+      const ctx = new (window.AudioContext || (window as any).webkitAudioContext)({ sampleRate: 24000 });
+      const audioBuffer = await decodeAudioData(decodeBase64(base64Audio), ctx, 24000, 1);
+      const source = ctx.createBufferSource();
+      source.buffer = audioBuffer;
+      source.connect(ctx.destination);
+      source.start();
+      return new Promise((resolve) => { source.onended = () => { ctx.close(); resolve(true); }; });
+    }
+  } catch (error) { console.error("TTS Error:", error); }
+}
+</file>
+<!-- END OF FILE: services/audioService.ts -->
+
+================================================================================
+END OF MASTER CODEBASE CONSOLIDATION
+================================================================================
